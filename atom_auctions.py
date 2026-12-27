@@ -235,11 +235,37 @@ def normalize(raw, now, source):
     return {k: scalar(v) for k,v in row.items()}
 
 
-def collect_pages(mode, getter=fetch):
+class PaginationChanged(ValueError):
+    """A changing live result set can require one new sweep."""
+
+
+def _auction_identity(r):
+    aid=str(pick(r,"domain_auction_id","auction_id"))
+    domain=str(r.get("domain_name","")).strip().casefold()
+    if not aid.isdigit() or not re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z0-9-]+",domain):
+        raise ValueError("Invalid or missing auction identity")
+    return aid,domain
+
+
+def _merge_observation(rows, r):
+    """Deduplicate by listing ID, accepting normal live bid/status changes."""
+    aid,domain=_auction_identity(r)
+    if aid in rows:
+        if _auction_identity(rows[aid])[1]!=domain:
+            raise ValueError(f"Conflicting domain identity for auction ID {aid}")
+        # Later observations can have updated bids, reserve status, or other fields.
+        rows[aid]={**rows[aid],**r}
+        return True
+    rows[aid]=r
+    return False
+
+
+def _collect_sweep(mode, getter):
     base = CLOSED if mode == "closed" else ENDING
     rows = {}
     first = None
     page = 1
+    raw_count = duplicates = 0
     while True:
         if MAX_PAGES and page > MAX_PAGES:
             raise ValueError("Page limit exceeded; increase ATOM_MAX_PAGES after reviewing size")
@@ -247,7 +273,8 @@ def collect_pages(mode, getter=fetch):
         if mode == "ending" or page > 1:
             url += "?send_data=true"
         data = extract_page(getter(url))
-        print(f"Page {page}: {len(data['domains'])} records; advertised {data['nbHits']} total", flush=True)
+        n=len(data["domains"])
+        print(f"Page {page}: {n} records; advertised {data['nbHits']} total", flush=True)
         if data["page"] != page:
             raise ValueError("Atom returned the wrong page; no archive update")
         if mode == "ending" and data.get("sortBy") != "ad_ending_asc":
@@ -255,24 +282,100 @@ def collect_pages(mode, getter=fetch):
         if first is None:
             first = data
         elif (data["nbHits"], data["totalPages"]) != (first["nbHits"], first["totalPages"]):
-            raise ValueError("Auction list changed during pagination; retry next poll")
+            raise PaginationChanged("Auction list count changed during pagination")
+        per_page=data.get("hitsPerPage")
+        if isinstance(per_page,int) and not isinstance(per_page,bool) and per_page>0:
+            expected=max(0,min(per_page,data["nbHits"]-(page-1)*per_page))
+            if n!=expected:
+                raise PaginationChanged(f"Page {page} contains {n} rows; expected {expected}")
+        raw_count+=n
         for r in data["domains"]:
             if not isinstance(r, dict):
                 raise ValueError("Invalid auction record")
             if mode == "ending" and str(r.get("a_status", "")).casefold() != "active":
                 raise ValueError("Ending Soon returned a non-active auction")
-            aid = str(pick(r, "domain_auction_id", "auction_id"))
-            if aid in rows:
-                if rows[aid] != r:
-                    raise ValueError(f"Conflicting duplicate auction ID {aid}")
-                print(f"Duplicate auction ID {aid} ignored", flush=True)
-            rows[aid] = r
+            if _merge_observation(rows,r):
+                duplicates+=1
+                print(f"Duplicate auction ID {_auction_identity(r)[0]} ignored (latest observation retained)", flush=True)
         if page >= data["totalPages"]:
             break
         page += 1
         time.sleep(DELAY)
-    if len(rows) != first["nbHits"]:
-        raise ValueError(f"Expected {first['nbHits']} unique records; got {len(rows)}. No partial archive.")
+    if raw_count != first["nbHits"]:
+        raise PaginationChanged(f"Expected {first['nbHits']} raw rows; received {raw_count}")
+    return rows,dict(advertised_count=first["nbHits"],raw_count=raw_count,
+                     duplicate_rows=duplicates,pages=max(1,first["totalPages"]))
+
+
+def collect_pages(mode, getter=fetch, coverage=None):
+    """Retry a validated duplicate/moving snapshot once; never fabricate missing IDs."""
+    good=[]
+    retry_issue=""
+    attempts=0
+    for attempt in range(2):
+        attempts+=1
+        try:
+            rows,meta=_collect_sweep(mode,getter)
+        except PaginationChanged as exc:
+            retry_issue=str(exc)
+            print(f"WARNING: {exc}; {'retrying full pagination' if attempt==0 else 'retry exhausted'}.",flush=True)
+            if attempt==0:
+                time.sleep(DELAY)
+                continue
+            if not good:
+                raise ValueError("No fully validated pagination sweep; archive unchanged") from exc
+            break
+        # Invalid content, wrong pages and conflicting identities are still fatal.
+        good.append((rows,meta))
+        if meta["duplicate_rows"]==0:
+            break
+        if attempt==0:
+            print(f"Atom repeated {meta['duplicate_rows']} of {meta['raw_count']} rows. Retrying all pages once to recover missing IDs.",flush=True)
+            time.sleep(DELAY)
+    if not good:
+        raise ValueError("No fully validated pagination sweep; archive unchanged")
+    rows,meta=good[-1]
+    expected=meta["advertised_count"]
+    last_unique=len(rows)
+    for old,_ in good[:-1]:
+        for aid in set(old)&set(rows):
+            if _auction_identity(old[aid])[1]!=_auction_identity(rows[aid])[1]:
+                raise ValueError(f"Conflicting domain identity for auction ID {aid}")
+    combined=False
+    # If the latest sweep is still duplicate-affected and counts are stable,
+    # combine distinct IDs observed across both validated sweeps. Newest wins.
+    # If a clean sweep exists, use it as the current snapshot instead.
+    if meta["duplicate_rows"] and len(good)>1 and good[0][1]["advertised_count"]==expected:
+        old,_=good[0]
+        merged=dict(old)
+        for r in rows.values():
+            _merge_observation(merged,r)
+        if len(merged)>last_unique:
+            rows=merged
+            combined=True
+    captured=len(rows)
+    missing=max(0,expected-captured)
+    duplicates_seen=sum(x[1]["duplicate_rows"] for x in good)
+    if combined:
+        status="COMBINED_SWEEPS"
+        note=f"Captured {captured:,} distinct auction IDs across {len(good)} validated sweeps; Atom advertised {expected:,} on the latest sweep. {missing:,} fewer IDs than advertised. Live inventory can move; this combined list is not a single point-in-time snapshot."
+    elif missing:
+        status="DUPLICATE_SHORTFALL"
+        note=f"Atom advertised {expected:,} auction rows; {captured:,} distinct auction IDs were available after deduplication. {missing:,} fewer IDs than advertised. Duplicate rows were not archived twice; unavailable records were not fabricated."
+    elif duplicates_seen or retry_issue:
+        status="RECOVERED"
+        note=f"Recovered a full validated sweep: {captured:,} distinct IDs of {expected:,} advertised after retry."
+    else:
+        status="COMPLETE"
+        note=f"Captured {captured:,} distinct IDs of {expected:,} advertised across all {meta['pages']} available pages."
+    if retry_issue and missing:
+        note+=" One pagination sweep could not be validated; only validated observations were retained."
+    details=dict(meta,unique_count=captured,missing_count=missing,attempts=attempts,
+                 validated_sweeps=len(good),duplicate_rows_seen=duplicates_seen,
+                 coverage_status=status,coverage_note=note)
+    if coverage is not None:
+        coverage.update(details)
+    print(("WARNING: " if status in ("DUPLICATE_SHORTFALL","COMBINED_SWEEPS") else "")+note,flush=True)
     return list(rows.values())
 
 
@@ -298,7 +401,7 @@ def snapshot_path(dest, mode, day):
     return dest / "reports" / f"{day}-{mode}.csv"
 
 
-def archived(dest, mode, rows, now):
+def archived(dest, mode, rows, now, coverage=None):
     master_path = dest / "auction_history.csv"
     master = {r["auction_id"]:r for r in read_csv(master_path)}
     if len(master) != len(read_csv(master_path)):
@@ -309,7 +412,7 @@ def archived(dest, mode, rows, now):
     if mode == "closed" and previous and not previous.intersection(current):
         print("WARNING: consecutive closed snapshots do not overlap; earlier auctions may have been missed.", flush=True)
     if mode == "closed" and len(rows) >= 50:
-        print("NOTE: all advertised records fetched; source may limit recent results. Polling cannot guarantee complete coverage of simultaneous closes.", flush=True)
+        print("NOTE: source may limit recent results. Polling cannot guarantee complete coverage of simultaneous closes.", flush=True)
     for row in rows:
         old = master.get(row["auction_id"], {})
         row["first_seen_utc"] = old.get("first_seen_utc") or row["captured_at_utc"]
@@ -338,6 +441,12 @@ def archived(dest, mode, rows, now):
                           overlap_count=len(previous & current),previous_count=len(previous),
                           no_overlap="yes" if previous and not previous.intersection(current) else "no"))
         write_csv(polls_path,polls,["captured_at_utc","captured_at_ist","visible_count","overlap_count","previous_count","no_overlap"])
+    if coverage:
+        poll_path=dest/"collection_coverage.csv"
+        coverage_rows=read_csv(poll_path)
+        record=dict(coverage,mode=mode,day=day,captured_at_utc=iso(now),captured_at_ist=iso(now,IST))
+        coverage_rows.append(record)
+        write_csv(poll_path,coverage_rows,["mode","day","captured_at_utc","captured_at_ist","advertised_count","raw_count","unique_count","missing_count","duplicate_rows","duplicate_rows_seen","pages","attempts","validated_sweeps","coverage_status","coverage_note"])
     # A dated, UTC-timestamped observation file preserves changing bids and statuses.
     stamp_name = now.strftime("%Y%m%dT%H%M%S%fZ")
     write_csv(dest/"snapshots"/day/f"{mode}-{stamp_name}.csv", rows)
@@ -355,7 +464,7 @@ def sort_report(rows, mode):
     return sorted(rows,key=lambda r:(order.get(r["outcome"],5),-(number(r["bids"]) or 0),-(number(r["bid_price_usd"]) or 0),r["domain"].lower()))
 
 
-def report(rows, mode, day, visible_ids=None, polls=None, archive_count=None):
+def report(rows, mode, day, visible_ids=None, polls=None, archive_count=None, coverage=None):
     """HTML-only email. For closed mode, rows come from the cumulative closed archive."""
     report_date=date.fromisoformat(day)
     yesterday=(report_date-timedelta(days=1)).isoformat()
@@ -411,18 +520,26 @@ def report(rows, mode, day, visible_ids=None, polls=None, archive_count=None):
         kpis=[("Ending in 24h" if WINDOW_HOURS==24 else f"Ending in {WINDOW_HOURS:g}h",len(selected)),("High priority",high),("Watch",priority_counts["P2 WATCH"]),("All active captured",len(rows))]
         series=[(tag,[r for r in selected if r["priority"]==tag]) for tag in ("P1 HIGH PRIORITY","P2 WATCH","P3 REVIEW")]
         daily=selected
-        cover=f"All available active auction pages were archived. This email shows every active listing ending in the next {WINDOW_HOURS:g} hours. P1 = at least 10 bids, No Reserve or Reserve Met, and at least 30 TLDs or 10 years old. Other scores are research heuristics, not verified valuations."
+        cover=f"Observed active auction records were archived. This email shows captured active listings ending in the next {WINDOW_HOURS:g} hours. P1 = at least 10 bids, No Reserve or Reserve Met, and at least 30 TLDs or 10 years old. Other scores are research heuristics, not verified valuations."
         detail=f"No reserve: {sum(r.get('reserve_status')=='No Reserve' for r in selected)} · Reserve met: {sum(r.get('reserve_status')=='Reserve Met' for r in selected)} · Reserve not met: {sum(r.get('reserve_status')=='Reserve Not Met' for r in selected)}"
     extensions=Counter(r.get("extension","") for r in daily if r.get("extension"))
     top_extensions=" · ".join(f"{k}: {v}" for k,v in extensions.most_common(8)) or "No records for this period"
     top_activity=sorted(daily,key=lambda r:-(number(r.get("bids")) or 0))[:5]
     activity=" · ".join(f"{r['domain']} ({r.get('bids') or '—'} bids)" for r in top_activity) or "No records"
+    coverage=coverage or {}
+    coverage_note=coverage.get("coverage_note","")
+    coverage_status=coverage.get("coverage_status","")
     plain=[subject,detail,"Extensions: "+top_extensions,"Most bids: "+activity,cover]
+    if coverage_note: plain.append("Collection coverage: "+coverage_note)
     colors={"PURCHASED":("#dcfce7","#166534"),"ENDED_RESERVE_NOT_MET":("#fee2e2","#991b1b"),
             "ENDED_NO_BIDS":("#f1f5f9","#475569"),"ENDED_UNCONFIRMED":("#fef3c7","#92400e"),"UPCOMING":("#e0e7ff","#3730a3"),
             "P1 HIGH PRIORITY":("#dcfce7","#166534"),"P2 WATCH":("#fef3c7","#92400e"),"P3 REVIEW":("#f1f5f9","#475569")}
     label={"PURCHASED":"Purchased","ENDED_RESERVE_NOT_MET":"Reserve not met","ENDED_NO_BIDS":"No bids","ENDED_UNCONFIRMED":"Ended · unconfirmed","UPCOMING":"Upcoming","P1 HIGH PRIORITY":"P1 · High","P2 WATCH":"P2 · Watch","P3 REVIEW":"P3 · Review"}
     parts=['<!doctype html><html lang="en"><body style="margin:0;background:#f0f3f8;color:#15243a;font-family:Arial,sans-serif"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:18px 6px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:940px;background:#fff;border:1px solid #dce3ee"><tr><td style="background:#132740;color:#fff;padding:25px"><p style="margin:0;color:#b7cee8;font-size:13px;letter-spacing:1px">ATOM AUCTION INTELLIGENCE</p><h1 style="font-size:26px;margin:12px 0 6px">'+("Daily auction results" if mode=="closed" else "Ending soon watchlist")+'</h1><p style="margin:0;color:#c5d7eb">'+esc(day)+' · India Standard Time</p></td></tr><tr><td style="padding:18px">']
+    if coverage_note:
+        risk=coverage_status in ("DUPLICATE_SHORTFALL","COMBINED_SWEEPS")
+        bg,fg=("#fff3cd","#805500") if risk else ("#e7f5ed","#166534")
+        parts.append('<div style="padding:12px;margin:0 0 12px;background:'+bg+';color:'+fg+';font-size:13px;line-height:1.5"><b>Collection coverage</b><br>'+esc(coverage_note)+'</div>')
     parts.append('<table role="presentation" width="100%" cellspacing="5" cellpadding="8"><tr>')
     for title,value in kpis:
         parts.append('<td valign="top" width="25%" style="background:#edf3fa;border-top:3px solid #3869a6"><span style="font-size:11px;color:#526981">'+esc(title)+'</span><div style="font-size:23px;font-weight:bold;margin-top:6px">'+esc(value)+'</div></td>')
@@ -476,13 +593,15 @@ def deliver(dest, mode, day, preview=False, run_id=None):
     path=snapshot_path(dest,mode,day)
     if not path.exists(): raise ValueError(f"No collected snapshot for {day}, {mode}")
     rows=read_csv(path)
+    matching=[r for r in read_csv(dest/"collection_coverage.csv") if r.get("mode")==mode and r.get("day")==day]
+    coverage=matching[-1] if matching else {}
     if mode=="closed":
         history=read_csv(dest/"closed_history.csv")
         subject,plain,body=report(history or rows,mode,day,
             visible_ids={r["auction_id"] for r in rows},polls=read_csv(dest/"closed_polls.csv"),
-            archive_count=len(read_csv(dest/"auction_history.csv")))
+            archive_count=len(read_csv(dest/"auction_history.csv")),coverage=coverage)
     else:
-        subject,plain,body=report(rows,mode,day,archive_count=len(read_csv(dest/"auction_history.csv")))
+        subject,plain,body=report(rows,mode,day,archive_count=len(read_csv(dest/"auction_history.csv")),coverage=coverage)
     if preview:
         (dest/f"preview-{mode}.html").write_text(body,encoding="utf-8")
         print(plain)
@@ -534,16 +653,17 @@ def main():
     if args.har and (args.action!="collect" or args.mode!="closed"):
         p.error("--har only supports offline closed collection")
     if args.action=="collect":
+        coverage={}
         if args.har:
             body,now=from_har(args.har)
-            raw=collect_pages("closed",lambda url: body)
+            raw=collect_pages("closed",lambda url: body,coverage=coverage)
         else:
-            raw=collect_pages(args.mode)
+            raw=collect_pages(args.mode,coverage=coverage)
             now=datetime.now(UTC)
         rows=[normalize(r,now,args.mode) for r in raw]
         if args.mode=="ending":
             rows.sort(key=lambda r: r["ends_at_utc"] or "9999")
-        archived(args.data,args.mode,rows,now)
+        archived(args.data,args.mode,rows,now,coverage=coverage)
         print("Outcomes:",dict(Counter(r["outcome"] for r in rows)))
         print("Report day:",now.astimezone(IST).date().isoformat())
     else:
