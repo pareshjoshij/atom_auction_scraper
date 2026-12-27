@@ -1,0 +1,109 @@
+name: Atom Auctions
+
+on:
+  schedule:
+    - cron: '30 0 * * *' # 06:00 IST
+    - cron: '30 15 * * *' # 21:00 IST
+    - cron: '5 * * * *' # Hourly closed-history poll, no mail
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Which collector to run
+        required: true
+        type: choice
+        options: [closed, ending]
+        default: closed
+
+permissions:
+  contents: write
+
+concurrency:
+  group: atom-auctions-history
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Select collector
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MANUAL_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          send=1
+          if [[ "$EVENT" == "workflow_dispatch" ]]; then
+            mode="$MANUAL_MODE"
+          elif [[ "$SCHEDULE" == "30 0 * * *" ]]; then
+            mode=closed
+          elif [[ "$SCHEDULE" == "30 15 * * *" ]]; then
+            mode=ending
+          elif [[ "$SCHEDULE" == "5 * * * *" ]]; then
+            mode=closed
+            send=0
+          else
+            echo "Unknown schedule"; exit 1
+          fi
+          [[ "$mode" == closed || "$mode" == ending ]]
+          echo "ATOM_MODE=$mode" >> "$GITHUB_ENV"
+          echo "ATOM_SEND_EMAIL=$send" >> "$GITHUB_ENV"
+          echo "ATOM_STATE=$RUNNER_TEMP/atom-auction-state" >> "$GITHUB_ENV"
+          echo "COLLECTOR: $mode"
+      - name: Prepare independent archive branch
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin refs/heads/atom-history >/dev/null; then
+            git fetch origin atom-history
+            git worktree add --detach "$ATOM_STATE" FETCH_HEAD
+          else
+            rc=$?
+            if [[ "$rc" != 2 ]]; then exit "$rc"; fi
+            git worktree add --detach "$ATOM_STATE" HEAD
+            git -C "$ATOM_STATE" switch --orphan atom-history
+          fi
+          mkdir -p "$ATOM_STATE/data"
+          cat > "$RUNNER_TEMP/save-atom-state" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          git -C "$ATOM_STATE" add -- data
+          if ! git -C "$ATOM_STATE" diff --cached --quiet; then
+            git -C "$ATOM_STATE" commit -m "$1"
+            git -C "$ATOM_STATE" push origin HEAD:refs/heads/atom-history
+          fi
+          SH
+          chmod +x "$RUNNER_TEMP/save-atom-state"
+      - name: Collect public Atom auction data
+        run: |
+          set -euo pipefail
+          python3 -m py_compile atom_auctions.py
+          python3 -u atom_auctions.py collect "$ATOM_MODE" --data "$ATOM_STATE/data"
+          day=$(TZ=Asia/Kolkata date +%F)
+          echo "REPORT_DAY=$day" >> "$GITHUB_ENV"
+      - name: Save CSV history before email
+        run: '"$RUNNER_TEMP/save-atom-state" "Archive Atom auction snapshot"'
+      - name: Send report email
+        if: env.ATOM_SEND_EMAIL == '1'
+        env:
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_RECIPIENT: ${{ secrets.SMTP_RECIPIENT }}
+          SMTP_HOST: ${{ vars.SMTP_HOST }}
+          SMTP_PORT: ${{ vars.SMTP_PORT }}
+        run: python3 -u atom_auctions.py mail "$ATOM_MODE" --day "$REPORT_DAY" --run-id "$GITHUB_RUN_ID" --data "$ATOM_STATE/data"
+      - name: Save delivery receipt
+        if: success() && env.ATOM_SEND_EMAIL == '1'
+        run: '"$RUNNER_TEMP/save-atom-state" "Record Atom report delivery"'
+      - name: Clean temporary worktree
+        if: always()
+        run: |
+          if [[ -n "${ATOM_STATE:-}" && -d "$ATOM_STATE" ]]; then
+            git worktree remove --force "$ATOM_STATE"
+          fi

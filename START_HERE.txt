@@ -1,0 +1,44 @@
+ATOM AUCTION SCRAPER — COMPLETE PACKAGE
+======================================
+This ZIP is self-contained. Do not combine it with V1 or V2 files.
+No Codespaces or local Python is required to deploy on GitHub.
+
+1. Extract this ZIP on your computer. Open the extracted folder.
+2. In your GitHub repository, select Add file > Upload files.
+3. Drag the CONTENTS of the extracted folder into the repository root (NOT
+   the entire enclosing folder). Upload atom_auctions.py, the .github
+   directory, and the other files. Commit to the default branch.
+4. Verify the exact GitHub file path:
+   .github/workflows/atom-auctions.yml
+
+IMPORTANT IF YOU CANNOT SEE .github:
+The workflow is included TWICE, as an identical exact copy.
+- .github/workflows/atom-auctions.yml (the working GitHub Actions workflow)
+- atom-auctions.yml (visible copy at ZIP root, for manual setup)
+If the dot folder was hidden or not uploaded, open the visible
+atom-auctions.yml in your GitHub repository, select Edit, copy its
+entire content, go to the repository root, select Add file > Create new
+file, name it exactly .github/workflows/atom-auctions.yml, paste the
+content and commit. Or move the visible file to that path.
+Only the file under .github/workflows is recognized as a workflow.
+If the correct file already exists, no extra setup is needed; the
+visible copy is harmless and can be deleted.
+
+5. Configure repository Actions secrets:
+   SMTP_USERNAME  (sender address)
+   SMTP_PASSWORD  (SMTP/app password)
+   SMTP_RECIPIENT (receiver address)
+   Optional repository variables SMTP_HOST and SMTP_PORT.
+   Never commit actual email passwords.
+6. Allow Actions to write repository contents.
+7. Go to Actions > Atom Auctions > Run workflow.
+   Select closed for a first manual test; then ending for the second.
+8. The collector creates/updates atom-history independently before email.
+
+Schedule: 06:00 IST closed report, 21:00 IST ending report, plus hourly
+silent closed-history updates. HTML-only email. All advertised pages
+are collected. Existing history is preserved, but source-limited results
+cannot guarantee all auction outcomes. Atom data and SMTP execution
+must still be verified in your live GitHub run.
+
+Read README.md for complete behavior, examples and testing.
