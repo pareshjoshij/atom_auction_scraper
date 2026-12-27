@@ -1,0 +1,2 @@
+﻿mode,day,captured_at_utc,captured_at_ist,advertised_count,raw_count,unique_count,missing_count,duplicate_rows,duplicate_rows_seen,pages,attempts,validated_sweeps,coverage_status,coverage_note
+ending,2026-12-28,2026-12-27T18:49:27+00:00,2026-12-28T00:19:27+05:30,1996,1996,1995,1,1,2,20,2,2,DUPLICATE_SHORTFALL,"Atom advertised 1,996 auction rows; 1,995 distinct auction IDs were available after deduplication. 1 fewer IDs than advertised. Duplicate rows were not archived twice; unavailable records were not fabricated."
