@@ -575,18 +575,70 @@ def report(rows, mode, day, visible_ids=None, polls=None, archive_count=None, co
     return subject,"\n".join(plain),"".join(parts)
 
 
-def mail_config():
-    # Explicit SMTP values for standalone use. Existing NotRenewing helper is optional.
-    username=os.getenv("SMTP_USERNAME","")
-    password=os.getenv("SMTP_PASSWORD","")
-    recipient=os.getenv("SMTP_RECIPIENT","")
-    if username and password and recipient:
-        return dict(username=username,recipient=recipient,host=os.getenv("SMTP_HOST") or "smtp.gmail.com",port=int(os.getenv("SMTP_PORT") or "465")),password
-    try:
-        from run_watch import load_settings
-    except ImportError as exc:
-        raise RuntimeError("Set SMTP_USERNAME, SMTP_PASSWORD, SMTP_RECIPIENT (and optional SMTP_HOST/PORT)") from exc
-    return load_settings()
+def mail_config(folder=None):
+    """Use NotRenewing's smtp_config.json + SMTP_PASSWORD / .env convention.
+    
+    If no JSON file exists, retain the previous standalone environment-only
+    configuration. Never read a password from the JSON file or print it.
+    """
+    folder = Path(folder) if folder is not None else Path(__file__).resolve().parent
+    config_path = folder / "smtp_config.json"
+    if config_path.is_file():
+        try:
+            saved = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("Cannot read smtp_config.json; check its JSON format.") from exc
+        if not isinstance(saved, dict):
+            raise ValueError("smtp_config.json must contain a JSON object.")
+        config = {key: saved.get(key) for key in ("host", "port", "username", "recipient")}
+        for key in ("host", "username", "recipient"):
+            if not isinstance(config[key], str) or not config[key].strip():
+                raise ValueError(f"Missing {key} in smtp_config.json.")
+            config[key] = config[key].strip()
+        config["recipient"] = os.getenv("ALERT_TO") or config["recipient"]
+        try:
+            config["port"] = int(config["port"])
+        except (TypeError, ValueError):
+            raise ValueError("Set port to 465 in smtp_config.json.") from None
+        if config["port"] != 465:
+            raise ValueError("Use port 465 for the NotRenewing SSL configuration.")
+        settings_source = "smtp_config.json"
+    else:
+        username = os.getenv("SMTP_USERNAME", "").strip()
+        recipient = (os.getenv("ALERT_TO") or os.getenv("SMTP_RECIPIENT") or "").strip()
+        if not username or not recipient:
+            raise RuntimeError(
+                "Missing smtp_config.json. Copy the existing NotRenewing smtp_config.json "
+                "beside atom_auctions.py (without any password), or set SMTP_USERNAME "
+                "and SMTP_RECIPIENT for standalone configuration."
+            )
+        config = dict(username=username, recipient=recipient,
+                      host=os.getenv("SMTP_HOST") or "smtp.gmail.com",
+                      port=int(os.getenv("SMTP_PORT") or "465"))
+        settings_source = "environment (standalone)"
+
+    # Match the old script: a nonempty runtime variable takes precedence.
+    password = os.getenv("SMTP_PASSWORD")
+    password_source = "environment"
+    if not password:
+        password_source = ".env"
+        env_path = folder / ".env"
+        if env_path.is_file():
+            for line in env_path.read_text(encoding="utf-8-sig").splitlines():
+                key, separator, value = line.partition("=")
+                if separator and key.strip() == "SMTP_PASSWORD":
+                    password = value
+                    break
+    if not password or not password.strip() or password == "PUT_YOUR_HOSTINGER_MAILBOX_PASSWORD_HERE":
+        raise RuntimeError(
+            "Missing SMTP_PASSWORD. Set the existing mailbox password in the runner's "
+            "SMTP_PASSWORD environment variable (GitHub Actions secret), or in a "
+            "private local .env beside atom_auctions.py. Do not commit .env."
+        )
+    print(f"[CONFIG OK] SMTP settings loaded from {settings_source}.", flush=True)
+    print(f"[CONFIG OK] Server: {config['host']}:{config['port']} (SSL)", flush=True)
+    print(f"[CONFIG OK] Password loaded from {password_source}.", flush=True)
+    return config, password
 
 
 def deliver(dest, mode, day, preview=False, run_id=None):
