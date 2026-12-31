@@ -20,3 +20,4 @@ closed,2026-12-30,2026-12-30T06:58:56+00:00,2026-12-30T12:28:56+05:30,50,50,50,0
 closed,2026-12-30,2026-12-30T10:33:48+00:00,2026-12-30T16:03:48+05:30,50,50,50,0,0,0,1,1,1,COMPLETE,Captured 50 distinct IDs of 50 advertised across all 1 available pages.
 closed,2026-12-30,2026-12-30T18:23:46+00:00,2026-12-30T23:53:46+05:30,50,50,50,0,0,0,1,1,1,COMPLETE,Captured 50 distinct IDs of 50 advertised across all 1 available pages.
 ending,2026-12-31,2026-12-30T21:34:28+00:00,2026-12-31T03:04:28+05:30,2929,2929,2928,1,4,9,30,2,2,COMBINED_SWEEPS,"Captured 2,928 distinct auction IDs across 2 validated sweeps; Atom advertised 2,929 on the latest sweep. 1 fewer IDs than advertised. Live inventory can move; this combined list is not a single point-in-time snapshot."
+closed,2026-12-31,2026-12-31T00:26:01+00:00,2026-12-31T05:56:01+05:30,50,50,50,0,0,0,1,1,1,COMPLETE,Captured 50 distinct IDs of 50 advertised across all 1 available pages.
